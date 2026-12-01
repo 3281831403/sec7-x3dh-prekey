@@ -32,22 +32,20 @@ def _key_bytes(value):
     return value.to_bytes(_KEY_LEN, "big")
 
 
-def _signature(identity_public, signed_prekey_public):
-    return hmac.new(
-        _key_bytes(identity_public),
-        b"x3dh-spk" + _key_bytes(signed_prekey_public),
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def _check_public(value, allow_one=False):
+def _check_public(value):
     if type(value) is not int:
         raise ValueError("invalid key")
-    if allow_one and value == 1:
-        return value
     if not (2 <= value < _MODULUS):
         raise ValueError("invalid key")
     return value
+
+
+def _signature(identity_public, signed_prekey_public):
+    return hmac.new(
+        _key_bytes(identity_public),
+        b"x3dh-spk|" + _key_bytes(signed_prekey_public),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def create_bundle(identity_private, signed_prekey_private, one_time_private=None, opk_id=None):
@@ -95,9 +93,14 @@ def verify_bundle(bundle):
         if type(opk_id) is not int or not (1 <= opk_id <= _MAX_OPK_ID):
             raise ValueError("invalid bundle")
     signature = bundle["signature"]
-    if not isinstance(signature, str) or len(signature) != 64:
+    if (
+        not isinstance(signature, str)
+        or len(signature) != 64
+        or any(c not in "0123456789abcdef" for c in signature)
+    ):
         raise ValueError("invalid bundle")
-    return True
+    expected = _signature(identity, signed)
+    return hmac.compare_digest(signature, expected)
 
 
 def open_exchange(identity_private, bundle):
@@ -123,6 +126,8 @@ def verify_prekeys(state):
     """Stage 2: re-check the parked bundle before any DH happens."""
     if state.get("phase") != "opened":
         raise ValueError("bad phase")
+    if not verify_bundle(state["bundle"]):
+        raise ValueError("invalid bundle")
     verified = dict(state)
     verified["bundle"] = dict(state["bundle"])
     verified["phase"] = "verified"
@@ -131,22 +136,22 @@ def verify_prekeys(state):
 
 def bind_ephemeral(state, ephemeral_private):
     """Stage 3: run the DH combinations and build the header."""
-    if state.get("phase") not in ("opened", "verified"):
+    if state.get("phase") != "verified":
         raise ValueError("bad phase")
     if type(ephemeral_private) is not int or not (1 <= ephemeral_private < _MODULUS - 1):
         raise ValueError("invalid key")
     bundle = state["bundle"]
     ephemeral_public = pow(_GENERATOR, ephemeral_private, _MODULUS)
     dh1 = pow(bundle["signed_prekey_public"], state["identity_private"], _MODULUS)
-    dh2 = pow(bundle["signed_prekey_public"], ephemeral_private, _MODULUS)
+    dh2 = pow(bundle["identity_public"], ephemeral_private, _MODULUS)
     dh3 = pow(bundle["signed_prekey_public"], ephemeral_private, _MODULUS)
-    material = b"x3dh-shared|" + _key_bytes(dh1) + _key_bytes(dh3) + _key_bytes(dh2)
-    if bundle["one_time_public"] is not None and bundle["opk_id"] == 0:
+    material = b"x3dh-shared|" + _key_bytes(dh1) + _key_bytes(dh2) + _key_bytes(dh3)
+    if bundle["one_time_public"] is not None:
         dh4 = pow(bundle["one_time_public"], ephemeral_private, _MODULUS)
         material += _key_bytes(dh4)
     shared = _digest(material)
     ad = _digest(
-        b"x3dh-ad|" + _key_bytes(bundle["identity_public"]) + _key_bytes(state["identity_public"])
+        b"x3dh-ad|" + _key_bytes(state["identity_public"]) + _key_bytes(bundle["identity_public"])
     )
     bound = dict(state)
     bound["ephemeral_private"] = ephemeral_private
@@ -165,7 +170,7 @@ def finish_exchange(state):
     """Stage 4: derive the root key from shared secret and associated data."""
     if state.get("phase") != "bound":
         raise ValueError("bad phase")
-    root = _digest(b"x3dh-root" + state["shared"] + state["ad"])
+    root = _digest(b"x3dh-root|" + state["shared"] + state["ad"])
     finished = dict(state)
     finished["root"] = root
     finished["phase"] = "finished"
@@ -196,7 +201,7 @@ def respond(
         if type(one_time_private) is not int or not (
             1 <= one_time_private < _MODULUS - 1
         ):
-            raise ValueError("invalid one-time prekey")
+            raise ValueError("invalid header")
     own_public = pow(_GENERATOR, identity_private, _MODULUS)
     dh1 = pow(peer, signed_prekey_private, _MODULUS)
     dh2 = pow(ephemeral, identity_private, _MODULUS)
@@ -207,7 +212,7 @@ def respond(
         material += _key_bytes(dh4)
     shared = _digest(material)
     ad = _digest(b"x3dh-ad|" + _key_bytes(peer) + _key_bytes(own_public))
-    root = _digest(b"x3dh-root" + shared + ad)
+    root = _digest(b"x3dh-root|" + shared + ad)
     return {"shared": shared, "ad": ad, "root": root}
 
 
@@ -221,7 +226,7 @@ def encode_header(header):
     opk_id = header["opk_id"]
     if type(opk_id) is not int or not (0 <= opk_id <= _MAX_OPK_ID):
         raise ValueError("invalid header")
-    return "x3dh1 ek=%s opk=%04d" % (_key_bytes(ephemeral).hex(), opk_id)
+    return "x3dh1 ek=%s opk=%d" % (_key_bytes(ephemeral).hex(), opk_id)
 
 
 def decode_header(text):
